@@ -62,6 +62,25 @@ _SPEC: dict = {
                     "help": "Read ONLY from --cache-dir, no network",
                 },
                 {
+                    "name": ["--download-images", "--no-download-images"],
+                    "type": "flag",
+                    "default": None,
+                    "help": (
+                        "Persist image binaries to a local directory and reference "
+                        "them by local path. Default: off. Also configurable via "
+                        "AVOCADO_DOWNLOAD_IMAGES or config.yaml download_images."
+                    ),
+                },
+                {
+                    "name": ["--images-dir"],
+                    "type": "Path",
+                    "default": None,
+                    "help": (
+                        "Directory for downloaded images (only used when "
+                        "--download-images is on). Default: ~/.avocado/images."
+                    ),
+                },
+                {
                     "name": ["--depth"],
                     "type": "int",
                     "default": None,
