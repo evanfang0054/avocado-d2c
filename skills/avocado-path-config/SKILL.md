@@ -263,6 +263,12 @@ unzip -l dist/avocado_d2c-*.whl | grep _bundled
 # 应看到 _bundled/presets/antd.yaml 与 _bundled/var-maps/antd.yaml
 ```
 
+## var-map 与下载开关（2026-12 实测，Atom 设计系统）
+
+- **var-map 的 key 要用稳定 ID**：`VariableID:<variable-key>`（不含 `/local-node-id`）。Figma 重新发布库后 local id 会变，带 local id 的旧 key 全部失配；重建时同时保留旧完整 ID 作兼容（Atom：313 条稳定 key + 999 条旧完整 ID）。修改后记得同步一份到 `packages/avocado/src/avocado/_bundled/var-maps/<name>.yaml`，否则 wheel 安装仍是旧映射。
+- **图片下载默认关**：`resolve_download_images(cli_flag)` 优先级 CLI `--download-images/--no-download-images` > 环境变量 `AVOCADO_DOWNLOAD_IMAGES` > `~/.avocado/config.yaml` 的 `download_images` > `False`；输出目录 `resolve_images_dir(cli_path)` 对应 `--images-dir` > `AVOCADO_IMAGES_DIR` > config `images_dir`。单色矢量图内联由 `AVOCADO_INLINE_SVG`（默认 `1`）控制，不走 config。
+- 新增路径配置的配置项必须有单一解析函数放在 `paths.py`，不要散落在 parser/cli 里各读一遍环境变量；`tests/test_download_config.py` 覆盖优先级。
+
 ## 相关 skill
 
 - [avocado-d2c](../avocado-d2c/SKILL.md) — 用 preset / var-map 的主流程

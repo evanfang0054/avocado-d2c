@@ -552,6 +552,17 @@ avocado <url> ... --trace-adapter=hook          # 只看插件 hook 统计
 6. **helper text 匹配后代 name** → 把 container FRAME 拖出来双重渲染
 7. **改 antd.yaml 不跑覆盖率测试** → `test_preset_coverage.py` 要求 ≥95%
 
+## 证据门槛：有依据才映射（2026-12 实测，Atom 多品类回归）
+
+- **规则**：带 `dynamicProps` 的 leaf 组件，extractor 抽不到真实数据（全空/空串/空列表）时判识别失败 → 返回原 DOM，issue 记 `code="extractor-empty"`（`parser/component.py`）。不允许用空 props 硬渲染组件（会生成一个空壳组件，视觉与设计稿彻底脱节）。
+- 回归防护：`packages/avocado/tests/test_component_evidence_gate.py`。
+- **图标插件要有尺寸保护**：按名字匹配图标时同时校验 bbox ≤ 40px（宽高都算），否则会把同名的大容器/卡片误当图标替换。
+- **宁可少映射，不做伪映射**：以下类型验证过但故意不映射，保留原 DOM —— `Header`（整屏 IMAGE 头图，应拆「NavHeader + 背景图」后再单独做）、`Brand Logos`、桌面端 `Menu Bar`（抽不到菜单项）、`Button Group`（不是 FixedBar）、`D1/D2/D3 Icon` 包装层、`Booking Flow Card`、`List` 多选容器、社媒/支付品牌图标（Atom 图标库缺对应图标）。
+- **映射一个组件前先用 Figma REST 打真实实例**：`GET /v1/files/<key>/nodes?ids=<node>` 看 `componentProperties` 的键名与默认值，确认哪些字段能驱动 props（例如 `Menu Bar` 用 `Logo` / `Search input` / `Hamburger` 布尔属性推导 `showLogo` / `showSearchBar` / `items`；`Progress Bar - Stepper` 用 Step Label 文本列表 + 哪个是 Active 推导 `current`）。
+- **多行变体各自抽**：同一组件不同 componentId 的结构可能差很多（`Data Row` 单行 vs 多行 5072:20604 → 逐行 `DataRow`），不要用一个 extractor 通吃。
+- **只 import 根组件**：`Text.Title` 这类子组件不单独 import；dict/list 型 props 用 `json.dumps` 序列化（`generator/codegen.py`）。
+- **隐藏实例/不可见分支**：props 是 `{"guid": {...}}` 的 slot 占位不是真实数据，跳过。
+
 ## 相关 skill
 
 - [avocado-d2c](../avocado-d2c/SKILL.md) — 用 `--component-lib antd` 触发 preset 加载
@@ -568,5 +579,6 @@ avocado <url> ... --trace-adapter=hook          # 只看插件 hook 统计
 - 内置示例 preset（antd，18 entry）：`packages/avocado/src/avocado/_bundled/presets/antd.yaml`
 - 用户自建 preset/extractor 插件：`~/.avocado/presets/` + `~/.avocado/plugins/`（见 `docs/preset-guide.md`）
 - **name-recognizer 插件实例**：用户本地 `~/.avocado/plugins/` 下的自定义识别/提取插件（开源核心包不内置任何 extractor/recognizer）
+- 证据门槛：`parser/component.py` 的 `extractor-empty` + 测试 `tests/test_component_evidence_gate.py`
 - 测试：`packages/avocado/tests/test_component_*.py` + `test_preset_coverage.py` + `test_preset_schema.py`
 - leaf 字段 + Button alias：`docs/preset-guide.md`（leaf / componentId alias 章节）+ 根 `CLAUDE.md` 关键约束第 6 条（blockNameMatch 白屏保护）

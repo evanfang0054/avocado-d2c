@@ -137,6 +137,9 @@ d["hint"]                                # 提示去掉 --dry-run 真跑
 | CSS Variables 替换 | `--css-vars --var-map <name>` |
 | 加速回归（同输入已跑过） | `--cache-dir /tmp/figcache`（在线 + 写缓存） |
 | 零网络重跑 | `--cache-dir /tmp/figcache --offline` |
+| 下载图片（默认关闭） | `--download-images`（只下本页引用到的 imageRef）；输出目录 `--images-dir DIR` |
+| 强制不下载 | `--no-download-images`（优先级最高，覆盖 env 与 config） |
+| 单色矢量图标内联 | 默认开启，输出 `data:image/svg+xml;base64,...`；`AVOCADO_INLINE_SVG=0` 关闭 |
 | 调试输出（跳过美化） | `--no-beautify`（codegen 原始输出，更快） |
 | 调试加 data-figma-id 属性 | `--figma-id`（每个节点加 data-figma-id，traceability/debug 用，默认关） |
 | 适配调试透传 | `--trace-adapter[=preset,extractor,hook]`（opt-in 默认关；envelope 加 `data.trace`：preset 匹配链路 + path/suggestion、applied_details、extractor error 分类、插件 hook 统计、issues 聚合；供适配/还原度调试，详见 avocado-component-adapter skill） |
@@ -352,6 +355,29 @@ agent 解析时只读 stdout，stderr 仅用于人类查看 / debug。
 3. **重试 `invalid_argument`** → exit 2 是参数错误，改参数不要重试
 4. **给 `--offline` 不给 `--cache-dir`** → 报错；先在线跑一次补缓存
 5. **改了 pipeline 顺序** → 6 个优化 pass 顺序固定（见根 CLAUDE.md）
+
+## 多品类 H5 实测经验（2026-12，Atom 28 屏回归）
+
+**速度 / 磁盘**
+- 默认不下载任何图片（`resolve_download_images`：CLI > `AVOCADO_DOWNLOAD_IMAGES` > config.yaml `download_images` > false）。单页 7–39s，跑完 `du` 前后一致。
+- 开 `--download-images` 时只下本页引用的 imageRef（`collect_image_fill_refs` 白名单），实测 155s/74MB → 16s/1.2MB。
+- 单色、无描边的 VECTOR 图标直接内联 SVG data URI（`parser/image.py`，`AVOCADO_INLINE_SVG=0` 关闭），省 19 次 `/v1/images` 中的大部分；`api/figma.py` 有 render 内存 memo + 4 路 chunk 并行。
+- 临时目录以 `$TMPDIR`（`tempfile.gettempdir()`）为准：本机 `/tmp` 是软链，`-o /tmp/...` 与 Python 临时目录看到的不是同一个路径。
+
+**变量映射命中率**
+- var-map key 用 `VariableID:<variable-key>`（不含 `/local-node-id`），刷新库后仍能命中；同时保留旧的完整 ID 做兼容。`parser/css_variable.py:_lookup_var` 精确匹配失败后再按去 `/` 的 key 回退。
+- 文本样式数组 alias 取首个；补 `lineHeight`、`fontWeight` 裸数字、`fontFamily` 忽略 `", sans-serif"` 兜底；TEXT fill 替换 `color`，stroke 替换复合边框/阴影里的颜色段。
+- `collect_variables` 必须在 `apply_parse_passes` 之前跑（`inherit_promote` 会提升并删掉子节点值，之后再也采不到）。
+- 命中率 79%–98% 时，生成代码里 `text-[#...]` 应为 0；不为 0 说明还有未映射语义色，补 var-map 而不是接受字面值。
+
+**稳健性**
+- 隐藏根画板：`map_node` 对 `visible: false` 返回 `None`，下游 `inherit_promote` 直接崩（`NoneType has no attribute children`）。`cli.py` / `commands/responsive.py` 拿到 scene 后在根节点上兜底 `scene.visible = True`——编辑器里看不到的根帧用户依然要渲染。Figma `/v1/images` 对隐藏帧同样返回 null，属于同一根因。
+- 组件识别率（20%–39%）低不等于页面覆盖差：leaf 组件会吸收内部 span/矢量，分母仍是原始设计树。看「页面级组件覆盖」而不是只盯 rate。
+
+**预览与对照**
+- 本地预览用 Vite + React + Atom 源码别名，根字号别设 37.5px（与 tailwind rem 主题冲突），样式走 px 化主题 + `src/icons-shim.js`，`?p=<page>` 切页；宽屏页面（voluntary overflow）截图前先看 `document.documentElement.scrollWidth` 是否被撑开。
+- 对照组拼图：Figma `/v1/images/<key>?ids=<node>&format=png&scale=2` 取设计稿，ego-lite 在 DPR2 下整页截图，PIL 同宽并排 + PingFang 标题，裁到同一纵向区间（top..bottom）再比，避免整页高度不一致没法对齐。
+- 隐藏帧拿不到 Figma 渲染图时，不要硬拼空对照，直接说明「设计稿渲染为 null（隐藏帧）」。
 
 ## 相关 skill
 
