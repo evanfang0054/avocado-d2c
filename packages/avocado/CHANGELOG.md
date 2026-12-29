@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.7.1 (2026-12-29)
+
+### Bug Fixes
+
+- **schema**: List image download flags in schema introspection
+  ([`f53cfb5`](https://github.com/evanfang0054/avocado-d2c/commit/f53cfb58fe6135dcf510858834a1466c9005fd16))
+
+
 ## v1.7.0 (2026-12-29)
 
 ### Documentation
