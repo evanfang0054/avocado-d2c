@@ -375,6 +375,17 @@ def render_as_image(
             # No scaleMode info — Figma default for IMAGE is FILL
             tree.style["object-fit"] = "cover"
 
+    # Prefer inlining simple monochrome vector icons straight from the
+    # geometry already returned by /v1/files/:key/nodes?geometry=paths. This
+    # skips the /v1/images render round-trip (1-4s each) and needs no external
+    # URL or local download for those icons. Set AVOCADO_INLINE_SVG=0 to
+    # disable and fall back to the render API.
+    if is_vector_type and os.environ.get("AVOCADO_INLINE_SVG", "1") != "0":
+        inline_uri = _inline_svg_data_uri(scene)
+        if inline_uri:
+            tree.props["src"] = inline_uri
+            return inline_uri
+
     if client is None:
         # Dry run / no API call: emit placeholder src
         tree.props["src"] = f"// TODO: image for figma node {scene.id}"
@@ -493,6 +504,20 @@ def _ancestor_render_url(
         except Exception:
             continue
     return None
+
+
+def _inline_vector_ok(scene: SceneNode) -> bool:
+    """Cheap eligibility check for inlining a monochrome vector as SVG."""
+    if scene.type not in ("VECTOR", "LINE", "STAR", "POLYGON", "BOOLEAN_OPERATION"):
+        return False
+    if scene.children:
+        return False
+    if any(getattr(p, "visible", True) for p in (scene.strokes or [])):
+        return False
+    fills = [p for p in (scene.fills or []) if getattr(p, "visible", True)]
+    if len(fills) != 1 or fills[0].type != "SOLID":
+        return False
+    return True
 
 
 def _inline_svg_data_uri(scene: SceneNode) -> str | None:

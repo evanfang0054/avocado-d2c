@@ -39,6 +39,24 @@ _IMG_NODE_TYPES = frozenset(
 )
 
 
+def collect_image_fill_refs(scene: SceneNode) -> set[str]:
+    """imageRefs referenced by IMAGE paint fills anywhere in the scene.
+
+    A design file's /v1/files/:key/images table lists every library image,
+    including ones this page never uses. Filtering downloads to these refs
+    keeps opt-in image persistence fast and small.
+    """
+    refs: set[str] = set()
+    stack = [scene]
+    while stack:
+        n = stack.pop()
+        for paint in n.fills or []:
+            if getattr(paint, "type", None) == "IMAGE" and getattr(paint, "image_ref", None):
+                refs.add(paint.image_ref)
+        stack.extend(n.children or [])
+    return refs
+
+
 def collect_image_nodes(
     scene: SceneNode,
     *,
@@ -60,6 +78,12 @@ def collect_image_nodes(
     raster: list[tuple[str, str]] = []
     vector: list[tuple[str, str]] = []
 
+    import os as _os
+
+    from avocado.parser.image import _inline_svg_data_uri, _inline_vector_ok
+
+    inline_enabled = _os.environ.get("AVOCADO_INLINE_SVG", "1") != "0"
+
     def walk(n: SceneNode) -> None:
         nid = n.id
         if not nid:
@@ -67,8 +91,11 @@ def collect_image_nodes(
         t = n.type
         visible_fills = [p for p in (n.fills or []) if p.visible]
 
-        # VECTOR family → svg
+        # VECTOR family → svg (skip simple monochrome vectors: they are
+        # inlined from fillGeometry without any /v1/images round-trip)
         if include_vectors and t in _IMG_NODE_TYPES:
+            if inline_enabled and _inline_vector_ok(n) and _inline_svg_data_uri(n):
+                return
             vector.append((nid, "svg"))
             # VECTOR has no meaningful children to recurse into.
             return

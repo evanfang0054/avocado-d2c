@@ -229,6 +229,13 @@ def run_responsive(
             return
 
         scene = SceneNode.from_dict(doc)
+        # A hidden root frame is still what the user sees in the editor
+        # (visibility is only meaningful relative to a parent). Render it.
+        if scene is not None and not scene.visible:
+            scene.visible = True
+        if client._cache_dir or offline or getattr(client, "_download_images", False):
+            from avocado.parser.image_prefetch import collect_image_fill_refs
+            client.set_needed_image_fill_refs(collect_image_fill_refs(scene))
         if scene is None or scene.box is None:
             _fail(
                 f"frame {name!r} ({node_id}) has no bounding box; is it a FRAME/SECTION?",
@@ -253,6 +260,17 @@ def run_responsive(
             layout_mode=layout,
         )
         _strip_by_name(tree, list(strip_nodes))
+        if css_vars:
+            collection = collect_variables(
+                scene,
+                tree,
+                var_map=var_map,
+                with_fallback=True,
+                fallback_mode=var_fallback,
+            )
+            collection.variables = apply_css_var_hook(registry, collection.variables)
+            var_matched += collection.var_map_matched
+            var_total += collection.var_map_total
         tree = apply_parse_passes(
             tree,
             registry=registry,
@@ -270,17 +288,6 @@ def run_responsive(
                 entry = dict(entry)
                 entry.setdefault("frame", name)
                 inspect_warnings.append(entry)
-        if css_vars:
-            collection = collect_variables(
-                scene,
-                tree,
-                var_map=var_map,
-                with_fallback=True,
-                fallback_mode=var_fallback,
-            )
-            collection.variables = apply_css_var_hook(registry, collection.variables)
-            var_matched += collection.var_map_matched
-            var_total += collection.var_map_total
         apply_style_prop_modes(tree)
         apply_tailwind(tree)
         if precision.lower() != "unset":

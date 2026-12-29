@@ -190,6 +190,8 @@ class FigmaClient:
         session: requests.Session | None = None,
         cache_dir: str | Path | None = None,
         offline: bool = False,
+        download_images: bool = False,
+        images_dir: str | Path | None = None,
     ) -> None:
         # token 4-layer lookup: CLI flag > env var > ~/.avocado/config.yaml > project level
         # See avocado.paths.resolve_token
@@ -212,8 +214,25 @@ class FigmaClient:
         # exclusively from disk (no network at all).
         self._cache_dir = Path(cache_dir) if cache_dir else None
         self._offline = offline
+        # In-memory render memo: node_id -> rendered image URL / local path.
+        # Prefetch renders every vector in one batched call; without this memo
+        # the mapping walk re-requested each node one by one (/v1/images is
+        # ~2-4s per call, so an icon-heavy page spent 30s+ on duplicates).
+        self._render_memo: dict[tuple[str, str, str, float], str] = {}
         if self._cache_dir:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
+        # Opt-in image download: default OFF — images stay as inline SVG data
+        # URIs or Figma CDN URLs and nothing is written to disk. When ON,
+        # image binaries are saved under images_dir and src points at the
+        # local file. cache_dir (dev/offline cache) keeps downloading on its own.
+        self._download_images = bool(download_images)
+        # Optional whitelist: only these imageRefs get downloaded (None = all).
+        self._needed_image_fill_refs: set[str] | None = None
+        self._images_dir = (
+            Path(images_dir).expanduser()
+            if images_dir
+            else Path.home() / ".avocado" / "images"
+        )
 
     # ── cache helpers ─────────────────────────────────────────────────────────
 
@@ -305,6 +324,24 @@ class FigmaClient:
                 "nodes/ subdir exists (path is correct), but the requested node is not cached"
             )
         return " (" + "；".join(parts) + ")"
+
+    def _image_store_path(
+        self, file_key: str, kind: str, name: str, ext: str = ""
+    ) -> Path:
+        """Local destination for a downloaded image (kind: render / fills)."""
+        safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in name)[:120]
+        if ext and not safe.endswith("." + ext):
+            safe = f"{safe}.{ext}"
+        return self._images_dir / file_key / kind / safe
+
+    def _store_download(self, dest: Path, content: bytes) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+        return dest
+
+    def set_needed_image_fill_refs(self, refs) -> None:
+        """Whitelist of imageRefs to download; others keep their CDN URL."""
+        self._needed_image_fill_refs = {str(r) for r in refs if r}
 
     # ── public ──
 
@@ -403,6 +440,21 @@ class FigmaClient:
         format: str = "png",
         scale: float = 1.0,
     ) -> str:
+        memo_key = (ref.file_key, ref.node_id, format, float(scale))
+        memoed = self._render_memo.get(memo_key)
+        if memoed is not None:
+            return memoed
+        value = self._get_image_uncached(ref, format=format, scale=scale)
+        self._render_memo[memo_key] = value
+        return value
+
+    def _get_image_uncached(
+        self,
+        ref: FigmaNodeRef,
+        *,
+        format: str = "png",
+        scale: float = 1.0,
+    ) -> str:
         """Render a node to image; return the temporary image URL.
 
         Note: this RE-RENDERS the node from scratch (different quality from
@@ -455,6 +507,16 @@ class FigmaClient:
             except requests.RequestException:
                 # Fall back to the temp URL on download failure.
                 return url
+        if self._download_images:
+            dest = self._image_store_path(
+                ref.file_key, "render", f"{ref.node_id}_s{scale}", format
+            )
+            try:
+                r = self._session.get(url, timeout=self._timeout)
+                r.raise_for_status()
+                return str(self._store_download(dest, r.content))
+            except requests.RequestException:
+                return url
         return url
 
     # ── batch image fetch ────────────────────────────────────────────
@@ -464,7 +526,8 @@ class FigmaClient:
     # each node went through its own serial get_image call (1-3s each +
     # rate-limit backoff). This batch path collapses that to ⌈N/50⌉ API
     # calls + a concurrent download fan-out.
-    _BATCH_IMAGE_CHUNK = 50  # Figma accepts larger but 50 keeps URLs short
+    _BATCH_IMAGE_CHUNK = 50
+    _BATCH_RETRY_CHUNK = 4  # unresolved nested ids: small sequential retries (avoid 429)  # Figma accepts larger but 50 keeps URLs short
     _BATCH_DOWNLOAD_WORKERS = 8  # threads for parallel PNG/SVG download
 
     def _batch_cache_key(self, file_key: str, node_id: str, fmt: str, scale: float) -> Path:
@@ -505,25 +568,38 @@ class FigmaClient:
                 misses.append(nid)
 
         if not misses:
+            self._memoize_batch(results, file_key, format, scale)
             return results
 
         # Offline: cannot fetch — return partial results.
         if self._offline:
+            self._memoize_batch(results, file_key, format, scale)
             return results
 
-        # 2. Batch API calls (50 IDs each).
+        # 2. Batch API calls (50 IDs each). Chunks are rendered in parallel:
+        #    a 200-icon page needs 4 /v1/images calls, each ~2-4s; issuing
+        #    them serially was most of the d2c wall clock.
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
+        chunks = [
+            misses[i : i + self._BATCH_IMAGE_CHUNK]
+            for i in range(0, len(misses), self._BATCH_IMAGE_CHUNK)
+        ]
+
+        def _render_chunk(chunk: list[str]) -> dict:
+            return self._get(
+                f"/v1/images/{file_key}",
+                params={"ids": ",".join(chunk), "format": format, "scale": scale},
+            )
+
+        if len(chunks) == 1:
+            responses = [_render_chunk(chunks[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
+                responses = [f.result() for f in [ex.submit(_render_chunk, c) for c in chunks]]
+
         nid_to_url: dict[str, str] = {}
-        for i in range(0, len(misses), self._BATCH_IMAGE_CHUNK):
-            chunk = misses[i : i + self._BATCH_IMAGE_CHUNK]
-            params = {
-                "ids": ",".join(chunk),
-                "format": format,
-                "scale": scale,
-            }
-            path = f"/v1/images/{file_key}"
-            resp = self._get(path, params=params)
+        for resp in responses:
             images = resp.get("images", {})
             for nid, url in images.items():
                 if url:
@@ -531,16 +607,21 @@ class FigmaClient:
             if on_progress:
                 on_progress(len(results) + len(nid_to_url), len(node_ids))
 
-        # 3. Concurrent download into cache.
-        if self._cache_dir and nid_to_url:
+        # 3. Concurrent download (only when cache_dir or --download-images is on).
+        if (self._cache_dir or self._download_images) and nid_to_url:
 
             def _dl(nid_url: tuple[str, str]) -> tuple[str, str | None]:
                 nid, url = nid_url
-                ck = self._batch_cache_key(file_key, nid, format, scale)
                 try:
                     r = self._session.get(url, timeout=self._timeout)
                     r.raise_for_status()
-                    return nid, str(self._cache_put(ck, r.content))
+                    if self._cache_dir:
+                        ck = self._batch_cache_key(file_key, nid, format, scale)
+                        return nid, str(self._cache_put(ck, r.content))
+                    dest = self._image_store_path(
+                        file_key, "render", f"{nid}_s{scale}", format
+                    )
+                    return nid, str(self._store_download(dest, r.content))
                 except requests.RequestException:
                     return nid, url  # fall back to temp URL
 
@@ -551,11 +632,19 @@ class FigmaClient:
                     if path_or_url:
                         results[nid] = path_or_url
         else:
-            # No cache_dir: return temp URLs directly.
+            # Default: no download — return temp URLs directly.
             for nid, url in nid_to_url.items():
                 results[nid] = url
 
+        self._memoize_batch(results, file_key, format, scale)
         return results
+
+    def _memoize_batch(
+        self, results: dict[str, str], file_key: str, format: str, scale: float
+    ) -> None:
+        """Remember rendered URLs so per-node get_image() calls do not re-render."""
+        for nid, value in results.items():
+            self._render_memo[(file_key, nid, format, float(scale))] = value
 
     def get_image_fills(self, file_key: str) -> dict[str, str]:
         """Return {imageRef: url} for all image fills in a file.
@@ -596,7 +685,11 @@ class FigmaClient:
             # Download each original image to local cache so offline mode can
             # serve it without a (soon-expiring) signed CDN URL.
             local: dict[str, str] = {}
+            wanted = self._needed_image_fill_refs
             for image_ref, url in images.items():
+                if wanted is not None and image_ref not in wanted:
+                    local[image_ref] = url
+                    continue
                 img_key = self._cache_key("fills", file_key, "images", image_ref)
                 if img_key.exists():
                     local[image_ref] = str(img_key.relative_to(self._cache_dir))
@@ -611,6 +704,27 @@ class FigmaClient:
             setattr(self, cache_key, local)
             self._cache_put(disk_key, local)
             return local
+        if self._download_images:
+            # Opt-in download: save original fills locally and map imageRef
+            # to the local file path (instead of a soon-expiring CDN URL).
+            local_fills: dict[str, str] = {}
+            wanted = self._needed_image_fill_refs
+            for image_ref, url in images.items():
+                if wanted is not None and image_ref not in wanted:
+                    local_fills[image_ref] = url
+                    continue
+                dest = self._image_store_path(file_key, "fills", image_ref)
+                if not dest.exists():
+                    try:
+                        r = self._session.get(url, timeout=self._timeout)
+                        r.raise_for_status()
+                        self._store_download(dest, r.content)
+                    except requests.RequestException:
+                        local_fills[image_ref] = url
+                        continue
+                local_fills[image_ref] = str(dest)
+            setattr(self, cache_key, local_fills)
+            return local_fills
         setattr(self, cache_key, images)
         return images
 

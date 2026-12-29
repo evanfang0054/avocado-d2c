@@ -256,6 +256,22 @@ def _augment_plugin_matches(tree: TreeNode) -> None:
     "into this directory. Re-runs read from cache instead of the network.",
 )
 @click.option(
+    "--download-images/--no-download-images",
+    "download_images",
+    default=None,
+    help="Persist image binaries to a local directory and reference them by local path. "
+    "Default: off — images stay as inline SVG data URIs or Figma CDN URLs and nothing is written to disk. "
+    "Also configurable via AVOCADO_DOWNLOAD_IMAGES=1 or config.yaml download_images: true.",
+)
+@click.option(
+    "--images-dir",
+    "images_dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory for downloaded images (only used when --download-images is on). "
+    "Default: ~/.avocado/images, or config.yaml images_dir.",
+)
+@click.option(
     "--offline",
     is_flag=True,
     default=False,
@@ -512,6 +528,8 @@ def main(
     beautify_flag: bool,
     cache_dir: Path | None,
     offline: bool,
+    download_images: bool | None,
+    images_dir: Path | None,
     components: Path | None,
     component_lib: str | None,
     output_format: str,
@@ -874,11 +892,20 @@ def main(
     else:
         component_mapping = []
 
+    from avocado.paths import resolve_download_images, resolve_images_dir
+
+    download_images = resolve_download_images(download_images)
+    resolved_images_dir = resolve_images_dir(images_dir) if download_images else None
+    if images_dir is not None and not download_images:
+        warnings.append("--images-dir ignored: image download is off (default)")
+
     try:
         client = FigmaClient(
             token=token,
             cache_dir=cache_dir,
             offline=offline,
+            download_images=download_images,
+            images_dir=resolved_images_dir,
         )
     except FigmaError as e:
         # FIX: distinguish the failure type when client creation fails (mostly auth errors)
@@ -1091,6 +1118,13 @@ def main(
             emit_error("figma_not_found", f"figma api: {e}")
 
     scene = SceneNode.from_dict(doc_json)
+    # A hidden root frame is still what the user sees in the editor
+    # (visibility is only meaningful relative to a parent). Render it.
+    if scene is not None and not scene.visible:
+        scene.visible = True
+    if client._cache_dir or offline or getattr(client, "_download_images", False):
+        from avocado.parser.image_prefetch import collect_image_fill_refs
+        client.set_needed_image_fill_refs(collect_image_fill_refs(scene))
 
     # ── image prefetch ──
     # Single batched API call + concurrent download for all image nodes in
@@ -1142,20 +1176,10 @@ def main(
         layout_mode=layout,
     )
 
-    # ── post-parse optimization passes (pre-plugin) ──
-    # Order is defined once in parser/passes.py (shared with --responsive).
-    tree = apply_parse_passes(
-        tree,
-        registry=registry,
-        css_form=css_form,
-        auto_group_variance=auto_group_variance_flag,
-        inherit_promote=inherit_promote_flag,
-        strip_defaults=strip_defaults_flag,
-        unwrap_single=unwrap_single_flag,
-        gap_to_margin_enabled=gap_to_margin_flag,
-    )
-
-    # ── CSS variable replacement ──
+    # ── CSS variable replacement (before structural passes) ──
+    # Runs before inherit/apply passes: inherit_promote lifts inherited
+    # color/font styles out of TEXT nodes, so resolving bindings afterwards
+    # would leave promoted text colors as literals.
     css_collection = None  # set when css_vars=True; surfaced in envelope
     if css_vars:
         # FIX: error out when an explicit --var-map file is missing instead of silently ignoring it
@@ -1234,6 +1258,19 @@ def main(
                 "(2) var-map keys don't match this file's VariableIDs; "
                 f"(3) --depth too low returned shallow boundVariables. {_unmapped}"
             )
+
+    # ── post-parse optimization passes (pre-plugin) ──
+    # Order is defined once in parser/passes.py (shared with --responsive).
+    tree = apply_parse_passes(
+        tree,
+        registry=registry,
+        css_form=css_form,
+        auto_group_variance=auto_group_variance_flag,
+        inherit_promote=inherit_promote_flag,
+        strip_defaults=strip_defaults_flag,
+        unwrap_single=unwrap_single_flag,
+        gap_to_margin_enabled=gap_to_margin_flag,
+    )
 
     # User plugins may rewrite the collected variable table (e.g. rename
     # fig-var-<short> to a semantic convention before output).
@@ -1792,12 +1829,12 @@ def main(
                     f"{len(image_errors)} image(s) fetch failed in offline mode. "
                     f"Run online once with --cache-dir to populate, or remove --offline"
                 )
-        # FIX: in cache_dir/offline mode image srcs are absolute local paths; adjust for collaboration
-        if cache_dir or offline:
+        # FIX: in cache_dir/offline/download-images mode image srcs are absolute local paths; adjust for collaboration
+        if cache_dir or offline or download_images:
             if "hints" not in data:
                 data["hints"] = []
             data["hints"].append(
-                "image src uses absolute local cache paths (--cache-dir/--offline mode); "
+                "image src uses absolute local paths (--cache-dir/--offline/--download-images mode); "
                 "replace with CDN URLs or relative paths before sharing"
             )
         # FIX: token_source (so agents know which source actually provided the token)
@@ -1832,6 +1869,7 @@ def main(
             "css": css_form,
             "layout": layout,
             "offline": offline,
+            "download_images": download_images,
             "beautify": beautify_flag,
             "component_lib": component_lib,
             # FIX: complete the key flags (mode fully reproduces the output conditions)

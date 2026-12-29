@@ -161,3 +161,41 @@ def resolve_token(cli_token: str | None = None) -> str | None:
         return env_token
     cfg = load_user_config()
     return cfg.get("figma_token")
+
+
+def _truthy(value) -> bool:
+    """Accept bool or common string spellings for a config flag."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def resolve_download_images(cli_flag: bool | None = None) -> bool:
+    """Whether to download image binaries to local disk.
+
+    Precedence: CLI flag > env AVOCADO_DOWNLOAD_IMAGES > config.yaml
+    download_images > default False.
+
+    Default is off: images stay as inline SVG data URIs (simple monochrome
+    vectors) or Figma CDN URLs, so a conversion writes no image files.
+    """
+    if cli_flag is not None:
+        return bool(cli_flag)
+    env = os.environ.get("AVOCADO_DOWNLOAD_IMAGES")
+    if env is not None and env.strip() != "":
+        return _truthy(env)
+    cfg = load_user_config() or {}
+    return _truthy(cfg.get("download_images", False))
+
+
+def resolve_images_dir(cli_path: str | os.PathLike | None = None) -> Path:
+    """Directory for downloaded images: CLI > config images_dir > ~/.avocado/images."""
+    if cli_path:
+        return Path(cli_path)
+    cfg = load_user_config() or {}
+    raw = cfg.get("images_dir")
+    if raw:
+        return Path(str(raw)).expanduser()
+    return _user_avocado_root() / "images"
