@@ -501,3 +501,140 @@ def test_unknown_fallback_mode_raises() -> None:
     scene, tree = _bound_box("VariableID:abc/1:2")
     with pytest.raises(ValueError, match="fallback_mode"):
         collect_variables(scene, tree, fallback_mode="nope")
+
+
+# ── stable-key lookup & paint/text bindings ──
+
+
+def test_lookup_var_falls_back_to_stable_variable_key() -> None:
+    """Figma republishes change the local node id after '/', not the key."""
+    scene, tree = _bound_box("VariableID:abc/1:2")
+    collection = collect_variables(
+        scene, tree, var_map={"VariableID:abc": "brand-radius"}, fallback_mode="literal"
+    )
+    assert tree.style.get("border-radius") == "var(--brand-radius, 8px)"
+    assert collection.var_map_matched == 1
+
+
+def _text_node(bound: dict, style: dict | None = None) -> dict:
+    return {
+        "id": "2:1",
+        "name": "Label",
+        "type": "TEXT",
+        "visible": True,
+        "characters": "Hello",
+        "absoluteBoundingBox": {"x": 0, "y": 0, "width": 80, "height": 24},
+        "style": style
+        or {
+            "fontFamily": "Poppins",
+            "fontSize": 14,
+            "fontWeight": 400,
+            "lineHeightPx": 20,
+            "lineHeightUnit": "PIXELS",
+            "textAlignHorizontal": "LEFT",
+            "textAutoResize": "WIDTH_AND_HEIGHT",
+        },
+        "fills": [
+            {
+                "type": "SOLID",
+                "visible": True,
+                "color": {"r": 0.04, "g": 0.137, "b": 0.2, "a": 1.0},
+                "boundVariables": {
+                    "color": {
+                        "type": "VARIABLE_ALIAS",
+                        "id": "VariableID:head/15158:208",
+                    }
+                },
+            }
+        ],
+        "boundVariables": bound,
+    }
+
+
+def test_text_fill_binding_replaces_color() -> None:
+    scene = SceneNode.from_dict(_text_node({}))
+    tree = map_node(scene)
+    collection = collect_variables(
+        scene,
+        tree,
+        var_map={"VariableID:head": "aum-foreground-basic-heading"},
+        fallback_mode="literal",
+    )
+    assert tree.style.get("color") == "var(--aum-foreground-basic-heading, #0a2333)"
+    assert "aum-foreground-basic-heading" in collection.variables
+
+
+def test_text_style_binding_list_takes_first_alias() -> None:
+    scene = SceneNode.from_dict(
+        _text_node(
+            {
+                "fontSize": [
+                    {"type": "VARIABLE_ALIAS", "id": "VariableID:fs/1:1"}
+                ],
+                "lineHeight": [
+                    {"type": "VARIABLE_ALIAS", "id": "VariableID:lh/1:2"}
+                ],
+                "fontWeight": [
+                    {"type": "VARIABLE_ALIAS", "id": "VariableID:fw/1:3"}
+                ],
+                "fontFamily": [
+                    {"type": "VARIABLE_ALIAS", "id": "VariableID:ff/1:4"}
+                ],
+            }
+        )
+    )
+    tree = map_node(scene)
+    collect_variables(
+        scene,
+        tree,
+        var_map={
+            "VariableID:fs": "aum-body-small-font-size",
+            "VariableID:lh": "aum-body-small-line-height",
+            "VariableID:fw": "aum-body-regular-font-weight",
+            "VariableID:ff": "aum-body-font-family",
+        },
+        fallback_mode="literal",
+    )
+    assert tree.style.get("font-size") == "var(--aum-body-small-font-size, 14px)"
+    assert tree.style.get("line-height") == "var(--aum-body-small-line-height, 20px)"
+    assert tree.style.get("font-weight") == "var(--aum-body-regular-font-weight, 400)"
+    # font-family style carries a generic fallback; variable stores only the family
+    assert tree.style.get("font-family", "").startswith("var(--aum-body-font-family, Poppins")
+
+
+def test_stroke_binding_replaces_colour_inside_composite_border() -> None:
+    scene = SceneNode.from_dict(
+        {
+            "id": "3:1",
+            "name": "Card",
+            "type": "FRAME",
+            "visible": True,
+            "absoluteBoundingBox": {"x": 0, "y": 0, "width": 100, "height": 50},
+            "strokes": [
+                {
+                    "type": "SOLID",
+                    "visible": True,
+                    "color": {"r": 0.8, "g": 0.8, "b": 0.8, "a": 1.0},
+                    "boundVariables": {
+                        "color": {
+                            "type": "VARIABLE_ALIAS",
+                            "id": "VariableID:bord/15158:1",
+                        }
+                    },
+                }
+            ],
+            "strokeWeight": 1,
+            "strokeAlign": "INSIDE",
+        }
+    )
+    tree = map_node(scene)
+    collect_variables(
+        scene,
+        tree,
+        var_map={"VariableID:bord": "aum-border-basic-default"},
+        fallback_mode="literal",
+    )
+    shadow = str(tree.style.get("box-shadow") or tree.style.get("border") or "")
+    assert "var(--aum-border-basic-default, #cccccc)" in shadow
+    # width/style syntax stays intact around the colour segment
+    assert shadow.startswith("inset 0 0 0 1px var(--aum-border-basic-default, #cccccc)")

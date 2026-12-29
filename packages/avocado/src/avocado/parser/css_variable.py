@@ -21,9 +21,18 @@ from avocado.model.scene_node import SceneNode
 from avocado.model.tree_node import TreeNode
 from avocado.parser.style import paint_color_to_css
 
+
 # Properties we extract from boundVariables → CSS mapping
 # Figma property name → (css property name, value extractor)
 # Extractors take a SceneNode and return its current value (or None)
+def _font_weight_value(scene: SceneNode) -> str | float | None:
+    """font-weight has no px unit; normalise to a bare number string."""
+    if not scene.text_style or scene.text_style.font_weight is None:
+        return None
+    weight = float(scene.text_style.font_weight)
+    return str(int(weight)) if weight.is_integer() else str(weight)
+
+
 _SUPPORTED_PROPS: dict[str, tuple[str, callable]] = {
     "cornerRadius": ("border-radius", lambda s: s.corner_radius),
     "itemSpacing": ("gap", lambda s: s.item_spacing),
@@ -35,7 +44,15 @@ _SUPPORTED_PROPS: dict[str, tuple[str, callable]] = {
     # ── additional supported props ──
     "fontSize": ("font-size", lambda s: s.text_style.font_size if s.text_style else None),
     "fontFamily": ("font-family", lambda s: s.text_style.font_family if s.text_style else None),
-    "fontWeight": ("font-weight", lambda s: s.text_style.font_weight if s.text_style else None),
+    "fontWeight": ("font-weight", _font_weight_value),
+    "lineHeight": (
+        "line-height",
+        lambda s: (
+            s.text_style.line_height_px
+            if s.text_style and s.text_style.line_height_unit == "PIXELS"
+            else None
+        ),
+    ),
     # width/height not commonly var-bound; skip for KISS
 }
 
@@ -148,11 +165,10 @@ def _var_ref(
     fallback_mode: str = "fig-var",
 ) -> str:
     """Build a `var(--name, fallback)` string and register the variable."""
-    matched = full_id in var_map
     collection.var_map_total += 1
-    if matched:
+    name = _lookup_var(full_id, var_map)
+    if name is not None:
         collection.var_map_matched += 1
-        name = var_map[full_id]
         # Register under the name that actually appears in the output, so the
         # collection (and modify_css_var) describes the emitted CSS.
         collection.full_ids[name] = full_id
@@ -181,6 +197,39 @@ def _var_ref(
     return f"var(--{short})"
 
 
+def _lookup_var(full_id: str, var_map: dict[str, str]) -> str | None:
+    """Resolve a Figma binding id to a semantic CSS name.
+
+    Figma writes bindings as ``VariableID:<variable-key>/<local-node-id>``.
+    The local node id is reshuffled whenever the library variable is
+    republished, but the variable key (the part before the first ``/``) is
+    stable. Prefer an exact entry, then fall back to the key-only entry so a
+    var-map does not rot every time the design library is republished.
+    """
+    name = var_map.get(full_id)
+    if name is not None:
+        return name
+    key_only = full_id.split("/", 1)[0]
+    if key_only != full_id:
+        return var_map.get(key_only)
+    return None
+
+
+def _style_matches(style_value: object, expected: str, css_prop: str) -> bool:
+    """Whether a node's concrete style value equals the bound variable value.
+
+    ``font-family`` carries a generic fallback (``Cabin, sans-serif``) while
+    the variable only stores the family name, so compare the first family.
+    """
+    text = str(style_value).strip()
+    if text == expected:
+        return True
+    if css_prop == "font-family":
+        first = text.split(",", 1)[0].strip().strip("\"'")
+        return first == expected.strip().strip("\"'")
+    return False
+
+
 def _collect_recursive(
     scene: SceneNode,
     tree: TreeNode,
@@ -195,6 +244,13 @@ def _collect_recursive(
         for figma_prop, var_ref in bv.items():
             if figma_prop not in _SUPPORTED_PROPS:
                 continue
+            # Text-style bindings (fontSize/fontWeight/fontFamily/lineHeight)
+            # arrive as a list of aliases; take the first one.
+            if isinstance(var_ref, list):
+                var_ref = next(
+                    (r for r in var_ref if isinstance(r, dict) and r.get("id")),
+                    None,
+                )
             if not isinstance(var_ref, dict):
                 continue
             full_id = var_ref.get("id")
@@ -205,7 +261,7 @@ def _collect_recursive(
             # Replace in tree.style IF the corresponding CSS prop is set
             if css_prop in tree.style and value is not None:
                 expected = _format_value(value)
-                if str(tree.style[css_prop]) == expected:
+                if _style_matches(tree.style[css_prop], expected, css_prop):
                     tree.style[css_prop] = _var_ref(
                         full_id,
                         value,
@@ -248,9 +304,11 @@ def _collect_paint_bindings(
 ) -> None:
     """Scan fills/strokes paints for embedded boundVariables.color.
 
-    Replaces `background-color` for SOLID fills whose color is var-bound.
-    Strokes are registered in the collection but NOT replaced in style
-    (border is a composite `Npx solid color` value — KISS, don't touch).
+    SOLID fills bound to a variable replace `background-color` (or `color`
+    for TEXT nodes, whose first SOLID fill becomes the text colour).
+    Bound strokes replace only the colour segment of composite values such
+    as `1px solid #cecccc` or `inset 0 0 0 1px #cecccc`, leaving the width
+    and style syntax intact.
     """
     # Fills: replace background-color
     solid_fills = [p for p in scene.fills if p.visible and p.type == "SOLID" and p.bound_variables]
@@ -262,9 +320,14 @@ def _collect_paint_bindings(
         if not full_id:
             continue
         fallback = paint_color_to_css(paint)
-        if "background-color" in tree.style and fallback is not None:
-            if str(tree.style["background-color"]) == fallback:
-                tree.style["background-color"] = _var_ref(
+        target = None
+        for key in ("background-color", "color"):
+            if key in tree.style:
+                target = key
+                break
+        if target is not None and fallback is not None:
+            if str(tree.style[target]).strip().lower() == fallback.strip().lower():
+                tree.style[target] = _var_ref(
                     full_id,
                     fallback,
                     var_map,
@@ -277,7 +340,7 @@ def _collect_paint_bindings(
         else:
             _var_ref(full_id, fallback, var_map, False, collection, fallback_mode)
 
-    # Strokes: register only (border is composite, don't replace)
+    # Strokes: replace only the colour segment of composite border/shadow values.
     solid_strokes = [
         p for p in scene.strokes if p.visible and p.type == "SOLID" and p.bound_variables
     ]
@@ -289,4 +352,20 @@ def _collect_paint_bindings(
         if not full_id:
             continue
         fallback = paint_color_to_css(paint)
-        _var_ref(full_id, fallback, var_map, False, collection, fallback_mode)
+        if fallback is None:
+            _var_ref(full_id, fallback, var_map, False, collection, fallback_mode)
+            continue
+        replaced = False
+        if fallback_mode != "literal" or full_id in var_map or full_id.split("/", 1)[0] in var_map:
+            for key, current in list(tree.style.items()):
+                if key not in ("border", "border-top", "border-right", "border-bottom", "border-left", "outline", "box-shadow"):
+                    continue
+                text = str(current)
+                if fallback.lower() not in text.lower():
+                    continue
+                idx = text.lower().index(fallback.lower())
+                ref = _var_ref(full_id, fallback, var_map, with_fallback, collection, fallback_mode)
+                tree.style[key] = text[:idx] + ref + text[idx + len(fallback):]
+                replaced = True
+        if not replaced:
+            _var_ref(full_id, fallback, var_map, False, collection, fallback_mode)
