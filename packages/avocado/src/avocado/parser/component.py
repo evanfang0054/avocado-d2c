@@ -545,6 +545,20 @@ def apply_component(
     if m is None:
         return False
 
+    # Evidence gate: an entry that declares a dynamicProps extractor must
+    # actually yield data from this design node. Empty extraction means the
+    # component would render blank or with fabricated defaults, so keep the
+    # original Figma DOM (no component) instead of claiming a component.
+    _orig_state = (
+        tree.tag_name,
+        dict(tree.props),
+        tree.style_mode,
+        dict(tree.style_props),
+        tree.style_drop,
+        tree.is_component,
+        tree.component_package,
+    )
+
     # The component:'' pattern (Placeholder/Icon Left,
     # etc.) marks is_component=True (correct recognition-rate stats) but does
     # not change tag_name/DOM (keep the Figma SVG/children).
@@ -624,6 +638,27 @@ def apply_component(
                 pass  # zero-exception-risk: trace must never break the pipeline
         if extracted:
             tree.props.update(extracted)
+        elif m.leaf:
+            # Data-driven leaf component with nothing extracted: do not emit it.
+            (
+                tree.tag_name,
+                _props_back,
+                tree.style_mode,
+                tree.style_props,
+                tree.style_drop,
+                tree.is_component,
+                tree.component_package,
+            ) = _orig_state
+            tree.props = _props_back
+            tree.add_inspect(
+                severity="info",
+                code="extractor-empty",
+                message=(
+                    f"dynamicProps extractor {m.dynamic_props['extractor']!r} "
+                    f"returned no data for component {m.component!r}; kept original DOM."
+                ),
+            )
+            return False
         else:
             tree.add_inspect(
                 severity="info",

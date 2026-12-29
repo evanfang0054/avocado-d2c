@@ -149,7 +149,7 @@ def _collect_imports(root: TreeNode) -> str:
     while stack:
         n = stack.pop()
         if n.is_component and n.component_package and n.tag_name:
-            by_pkg.setdefault(n.component_package, set()).add(n.tag_name)
+            by_pkg.setdefault(n.component_package, set()).add(n.tag_name.split(".")[0])
         stack.extend(n.children)
     if not by_pkg:
         return ""
@@ -430,8 +430,10 @@ def _format_attr_value(v) -> str:
         if '"' in v:
             return f"{{'{v}'}}"
         return f'"{v}"'
-    # dict/list → JSON-like
-    return "{" + str(v) + "}"
+    # dict/list → JSON-like (json keeps true/false/null valid for JSX)
+    import json as _json
+
+    return "{" + _json.dumps(v, ensure_ascii=False) + "}"
 
 
 def _escape_text(s: str, *, react: bool = False) -> str:
