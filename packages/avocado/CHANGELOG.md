@@ -2,6 +2,25 @@
 
 <!-- version list -->
 
+## v1.7.0 (2026-12-29)
+
+### Documentation
+
+- **skills**: Record multi-category d2c findings
+  ([`19e1b3c`](https://github.com/evanfang0054/avocado-d2c/commit/19e1b3c602575a723a02c8c7ab919b94d2e4f8b3))
+
+### Features
+
+- **cli**: Make image downloads opt-in and speed up renders
+  ([`197f7bd`](https://github.com/evanfang0054/avocado-d2c/commit/197f7bd2bd81da512d7c28b0f940454058157f5d))
+
+- **parser**: Gate component mapping on extractor evidence
+  ([`7f70780`](https://github.com/evanfang0054/avocado-d2c/commit/7f707807d053b25850fd75e7ef604e488bf8174d))
+
+- **var-map**: Stable variable-key lookup and bundled atom map
+  ([`0ee74b3`](https://github.com/evanfang0054/avocado-d2c/commit/0ee74b3e8c287198c81a900d159815c1a4ec536c))
+
+
 ## v1.6.0 (2026-11-13)
 
 ### Bug Fixes
